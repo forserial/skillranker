@@ -527,6 +527,7 @@ fn test_attempts_and_loads_without_labels_no_adoption_leakage() {
         last_complete_event_id: "ev-tool-res".into(),
         last_offset_bytes: 512,
         updated_at_unix_ms: 1_700_000_000,
+        parser_version: CursorParserVersion::Unknown,
     };
 
     let obs = NewObservation {

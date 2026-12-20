@@ -412,7 +412,12 @@ impl fmt::Debug for LedgerStore {
     }
 }
 
-pub const LEDGER_TARGET_SCHEMA_VERSION: u32 = 2;
+pub const LEDGER_TARGET_SCHEMA_VERSION: u32 = 3;
+
+/// The first schema whose `session_cursors` rows record the parser version that read the bytes
+/// behind each watermark (sr-stbr). Older ledgers still work; their cursors are
+/// [`CursorParserVersion::Untracked`].
+pub const CURSOR_PARSER_VERSION_SCHEMA: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -991,7 +996,20 @@ pub const MIGRATION_V1_TO_V2: MigrationStep = MigrationStep {
 ) STRICT;",
 };
 
-pub const AVAILABLE_MIGRATIONS: &[MigrationStep] = &[MIGRATION_V1_TO_V2];
+/// Records which parser version read the bytes behind each cursor (sr-stbr). The column is
+/// nullable: rows written before it existed read back as [`CursorParserVersion::Unknown`], so an
+/// observation cursor is re-read once from the start and then carries the current version.
+/// `checksum` is the SHA-256 of `ddl`.
+pub const MIGRATION_V2_TO_V3: MigrationStep = MigrationStep {
+    from_version: 2,
+    to_version: 3,
+    name: "v3-cursor-parser-version",
+    checksum: "306c814c620f17c2a286aaf4e3c3fe50120896e702d24139341ed2947048ee31",
+    description: "Record the transcript parser version behind each session cursor",
+    ddl: "ALTER TABLE session_cursors ADD COLUMN parser_version INTEGER CHECK(parser_version IS NULL OR parser_version >= 0);",
+};
+
+pub const AVAILABLE_MIGRATIONS: &[MigrationStep] = &[MIGRATION_V1_TO_V2, MIGRATION_V2_TO_V3];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CursorKind {
@@ -1023,6 +1041,90 @@ impl std::str::FromStr for CursorKind {
     }
 }
 
+/// Which transcript parser read the bytes behind a cursor's watermark (sr-stbr).
+///
+/// A parser fix can change how records already behind a watermark should be read, so a reader
+/// resumes only from a watermark its own parser version wrote.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CursorParserVersion {
+    /// The ledger schema predates [`CURSOR_PARSER_VERSION_SCHEMA`] and cannot store the version.
+    /// Writes drop it, and reads cannot tell, so callers keep today's behaviour.
+    Untracked,
+    /// The schema stores versions but this row has none: it was written before the migration, or
+    /// by a source with no transcript parser (normalized imports).
+    Unknown,
+    /// The parser version that wrote this watermark.
+    Known(u32),
+}
+
+impl CursorParserVersion {
+    fn column_value(self) -> Option<i64> {
+        match self {
+            Self::Known(version) => Some(i64::from(version)),
+            Self::Untracked | Self::Unknown => None,
+        }
+    }
+}
+
+/// Whether this ledger's `session_cursors` table has the `parser_version` column. Writers ask
+/// inside their transaction, after its stamp check, which a concurrent migration fails because it
+/// advances the schema generation. The migration commits the column and the version together, so
+/// a reader sees one schema or the other, never the version without the column.
+fn tracks_cursor_parser_version(connection: &Connection) -> Result<bool, StoreError> {
+    let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    Ok(version >= i64::from(CURSOR_PARSER_VERSION_SCHEMA))
+}
+
+/// Upsert a cursor row, recording its parser version where the schema has the column.
+fn upsert_session_cursor(
+    connection: &Connection,
+    cursor: &SessionCursor,
+) -> Result<(), StoreError> {
+    let base = params![
+        cursor.workspace_root,
+        cursor.session_id,
+        cursor.agent_branch,
+        cursor.cursor_kind.as_str(),
+        cursor.transcript_generation as i64,
+        cursor.last_complete_event_id,
+        cursor.last_offset_bytes as i64,
+        cursor.updated_at_unix_ms as i64,
+    ];
+    if tracks_cursor_parser_version(connection)? {
+        let mut values = base.to_vec();
+        let parser_version = cursor.parser_version.column_value();
+        values.push(&parser_version);
+        connection.execute(
+            "INSERT INTO session_cursors (
+                workspace_root, session_id, agent_branch, cursor_kind,
+                transcript_generation, last_complete_event_id, last_offset_bytes, updated_at_unix_ms,
+                parser_version
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT (workspace_root, session_id, agent_branch, cursor_kind) DO UPDATE SET
+                transcript_generation = excluded.transcript_generation,
+                last_complete_event_id = excluded.last_complete_event_id,
+                last_offset_bytes = excluded.last_offset_bytes,
+                updated_at_unix_ms = excluded.updated_at_unix_ms,
+                parser_version = excluded.parser_version",
+            values.as_slice(),
+        )?;
+    } else {
+        connection.execute(
+            "INSERT INTO session_cursors (
+                workspace_root, session_id, agent_branch, cursor_kind,
+                transcript_generation, last_complete_event_id, last_offset_bytes, updated_at_unix_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT (workspace_root, session_id, agent_branch, cursor_kind) DO UPDATE SET
+                transcript_generation = excluded.transcript_generation,
+                last_complete_event_id = excluded.last_complete_event_id,
+                last_offset_bytes = excluded.last_offset_bytes,
+                updated_at_unix_ms = excluded.updated_at_unix_ms",
+            base,
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionCursor {
     pub workspace_root: String,
@@ -1033,6 +1135,7 @@ pub struct SessionCursor {
     pub last_complete_event_id: String,
     pub last_offset_bytes: u64,
     pub updated_at_unix_ms: u64,
+    pub parser_version: CursorParserVersion,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -4909,27 +5012,7 @@ impl LedgerStore {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_stamp(&tx, expected_stamp)?;
 
-        tx.execute(
-            "INSERT INTO session_cursors (
-                workspace_root, session_id, agent_branch, cursor_kind,
-                transcript_generation, last_complete_event_id, last_offset_bytes, updated_at_unix_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-            ON CONFLICT (workspace_root, session_id, agent_branch, cursor_kind) DO UPDATE SET
-                transcript_generation = excluded.transcript_generation,
-                last_complete_event_id = excluded.last_complete_event_id,
-                last_offset_bytes = excluded.last_offset_bytes,
-                updated_at_unix_ms = excluded.updated_at_unix_ms",
-            params![
-                cursor.workspace_root,
-                cursor.session_id,
-                cursor.agent_branch,
-                cursor.cursor_kind.as_str(),
-                cursor.transcript_generation as i64,
-                cursor.last_complete_event_id,
-                cursor.last_offset_bytes as i64,
-                cursor.updated_at_unix_ms as i64,
-            ],
-        )?;
+        upsert_session_cursor(&tx, cursor)?;
 
         self.directory.verify_database_file(&self.file, clock, cx)?;
         check_work(clock, cx)?;
@@ -4950,21 +5033,48 @@ impl LedgerStore {
         self.directory.verify_database_file(&self.file, clock, cx)?;
         refresh_busy_limit(&self.connection, clock, cx)?;
 
+        let tracked = tracks_cursor_parser_version(&self.connection)?;
+        let sql = if tracked {
+            "SELECT workspace_root, session_id, agent_branch, cursor_kind,
+                    transcript_generation, last_complete_event_id, last_offset_bytes, updated_at_unix_ms,
+                    parser_version
+             FROM session_cursors
+             WHERE workspace_root = ?1 AND session_id = ?2 AND agent_branch = ?3 AND cursor_kind = ?4"
+        } else {
+            "SELECT workspace_root, session_id, agent_branch, cursor_kind,
+                    transcript_generation, last_complete_event_id, last_offset_bytes, updated_at_unix_ms
+             FROM session_cursors
+             WHERE workspace_root = ?1 AND session_id = ?2 AND agent_branch = ?3 AND cursor_kind = ?4"
+        };
         let cursor = self
             .connection
             .query_row(
-                "SELECT workspace_root, session_id, agent_branch, cursor_kind,
-                        transcript_generation, last_complete_event_id, last_offset_bytes, updated_at_unix_ms
-                 FROM session_cursors
-                 WHERE workspace_root = ?1 AND session_id = ?2 AND agent_branch = ?3 AND cursor_kind = ?4",
+                sql,
                 params![workspace_root, session_id, agent_branch, kind.as_str()],
                 |row| {
                     let k_str: String = row.get(3)?;
-                    let k = CursorKind::parse_str(&k_str)
-                        .ok_or_else(|| rusqlite::Error::InvalidColumnType(3, "cursor_kind".into(), rusqlite::types::Type::Text))?;
+                    let k = CursorKind::parse_str(&k_str).ok_or_else(|| {
+                        rusqlite::Error::InvalidColumnType(
+                            3,
+                            "cursor_kind".into(),
+                            rusqlite::types::Type::Text,
+                        )
+                    })?;
                     let t_gen: i64 = row.get(4)?;
                     let off: i64 = row.get(6)?;
                     let upd: i64 = row.get(7)?;
+                    let parser_version = if tracked {
+                        match row.get::<_, Option<i64>>(8)? {
+                            Some(version) => {
+                                CursorParserVersion::Known(u32::try_from(version).map_err(
+                                    |_| rusqlite::Error::IntegralValueOutOfRange(8, version),
+                                )?)
+                            }
+                            None => CursorParserVersion::Unknown,
+                        }
+                    } else {
+                        CursorParserVersion::Untracked
+                    };
                     Ok(SessionCursor {
                         workspace_root: row.get(0)?,
                         session_id: row.get(1)?,
@@ -4974,6 +5084,7 @@ impl LedgerStore {
                         last_complete_event_id: row.get(5)?,
                         last_offset_bytes: off as u64,
                         updated_at_unix_ms: upd as u64,
+                        parser_version,
                     })
                 },
             )
@@ -5310,27 +5421,7 @@ impl LedgerStore {
         }
 
         // Upsert the cursor watermark
-        tx.execute(
-            "INSERT INTO session_cursors (
-                workspace_root, session_id, agent_branch, cursor_kind,
-                transcript_generation, last_complete_event_id, last_offset_bytes, updated_at_unix_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-            ON CONFLICT (workspace_root, session_id, agent_branch, cursor_kind) DO UPDATE SET
-                transcript_generation = excluded.transcript_generation,
-                last_complete_event_id = excluded.last_complete_event_id,
-                last_offset_bytes = excluded.last_offset_bytes,
-                updated_at_unix_ms = excluded.updated_at_unix_ms",
-            params![
-                cursor.workspace_root,
-                cursor.session_id,
-                cursor.agent_branch,
-                cursor.cursor_kind.as_str(),
-                cursor.transcript_generation as i64,
-                cursor.last_complete_event_id,
-                cursor.last_offset_bytes as i64,
-                cursor.updated_at_unix_ms as i64,
-            ],
-        )?;
+        upsert_session_cursor(&tx, cursor)?;
 
         let new_data_gen = expected_stamp
             .data_generation

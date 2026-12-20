@@ -793,7 +793,7 @@ fn doctor_reports_cleanup_debt_when_ledger_has_expired_records() {
     let status_pre =
         ledger_status(&invocation, &cx, LedgerLocation::Directory(dir.clone())).unwrap();
     assert_eq!(status_pre.status, "ready");
-    assert_eq!(status_pre.upgrade_available, Some(2));
+    assert_eq!(status_pre.upgrade_available, Some(3));
     let reported_debt = status_pre
         .cleanup_debt
         .expect("expected cleanup debt in status");

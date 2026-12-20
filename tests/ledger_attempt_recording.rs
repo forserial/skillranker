@@ -2359,6 +2359,167 @@ fn a_pass_ending_on_uuid_less_records_resumes_instead_of_rebuilding() {
     assert_eq!(f.observation_states(), vec!["loaded".to_string()]);
 }
 
+/// Observe a native transcript until it reports no backlog; returns the documents of every pass.
+fn observe_to_end(f: &Fixture, transcript: &str) -> Vec<Value> {
+    let mut documents = Vec::new();
+    for pass in 1..=6 {
+        let document = observe_native(f, transcript, &format!("catch-up pass {pass}"));
+        let done = document["unread_backlog"] == false;
+        documents.push(document);
+        if done {
+            return documents;
+        }
+    }
+    panic!("the transcript was not read to its end in six passes: {documents:?}");
+}
+
+fn observe_native(f: &Fixture, transcript: &str, label: &str) -> Value {
+    let out = f
+        .command(
+            1,
+            &[
+                "observe",
+                "--transcript",
+                transcript,
+                "--harness",
+                "claude_code",
+                "--json",
+            ],
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{label} failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// The stored observation cursor's parser version (`None` for NULL), or an error on a ledger
+/// whose schema has no such column.
+fn cursor_parser_version(f: &Fixture) -> rusqlite::Result<Option<i64>> {
+    rusqlite::Connection::open(f.ledger_db())?.query_row(
+        "SELECT parser_version FROM session_cursors WHERE cursor_kind = 'observation'",
+        [],
+        |row| row.get(0),
+    )
+}
+
+/// Pretend an earlier parser misread the load: the row a parser fix should upgrade.
+fn mark_load_attempted(f: &Fixture) {
+    let changed = rusqlite::Connection::open(f.ledger_db())
+        .unwrap()
+        .execute("UPDATE observations SET evidence_state = 'attempted'", [])
+        .unwrap();
+    assert_eq!(changed, 1);
+}
+
+/// A watermark written by another parser version is not trusted (sr-stbr).
+///
+/// A parser fix can change how records already behind the watermark read: sr-4no9 made Claude
+/// Skill loads that an older parser recorded as `attempted` read as `loaded`. The cursor now
+/// records which parser wrote it, and `observe` resumes only from its own version's watermark;
+/// any other version, or none (a row from before the v3 migration), re-reads from the start, and
+/// the ledger upgrades the existing row instead of adding one. The load sits at the start of a
+/// transcript longer than the 1 MiB repair rewind, so only a full re-read reaches it again.
+#[test]
+fn a_watermark_from_another_parser_version_is_re_read_from_the_start() {
+    let f = Fixture::new();
+    f.long_claude_session("parser-version", 2_100, 5);
+    f.ledger_init();
+    let out = f
+        .command(1, &["ledger", "migrate", "--apply", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "ledger migrate failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let transcript = f.transcript("parser-version");
+    let transcript_str = transcript.to_str().unwrap();
+    let current = i64::from(skillranker::context::jsonl::PARSER_VERSION);
+
+    observe_to_end(&f, transcript_str);
+    assert_eq!(f.observation_states(), vec!["loaded".to_string()]);
+    assert_eq!(cursor_parser_version(&f).unwrap(), Some(current));
+
+    // Same version: the watermark is trusted and the bounded rewind does not reach the load.
+    mark_load_attempted(&f);
+    let document = observe_native(&f, transcript_str, "same-version pass");
+    assert_eq!(document["unread_backlog"], false, "{document}");
+    assert_eq!(
+        f.observation_states(),
+        vec!["attempted".to_string()],
+        "a same-version cursor resumes; it must not re-read the whole transcript"
+    );
+
+    for (label, stored) in [
+        ("older version", Some(current - 1)),
+        ("newer version", Some(current + 1)),
+        ("unknown version", None),
+    ] {
+        mark_load_attempted(&f);
+        rusqlite::Connection::open(f.ledger_db())
+            .unwrap()
+            .execute(
+                "UPDATE session_cursors SET parser_version = ?1 WHERE cursor_kind = 'observation'",
+                [stored],
+            )
+            .unwrap();
+        let documents = observe_to_end(&f, transcript_str);
+        assert_eq!(
+            documents[0]["unread_backlog"], true,
+            "{label}: the first pass must restart at byte 0 and stop after one window"
+        );
+        assert_eq!(
+            f.observation_states(),
+            vec!["loaded".to_string()],
+            "{label}: the re-read upgrades the existing row and adds none"
+        );
+        assert_eq!(
+            cursor_parser_version(&f).unwrap(),
+            Some(current),
+            "{label}: the rebuilt cursor carries the current version"
+        );
+        let document = observe_native(&f, transcript_str, &format!("{label} idle pass"));
+        assert_eq!(
+            document["unread_backlog"], false,
+            "{label}: once rebuilt, the cursor resumes: {document}"
+        );
+    }
+}
+
+/// A ledger that predates the v3 migration has nowhere to store parser versions. `observe` keeps
+/// resuming there as it always did, rather than treating every pass as a version change and
+/// re-reading the transcript for ever; `sr ledger migrate --apply` enables the check.
+#[test]
+fn an_unmigrated_ledger_keeps_resuming_without_parser_versions() {
+    let f = Fixture::new();
+    f.long_claude_session("unmigrated", 2_100, 5);
+    f.ledger_init();
+    let transcript = f.transcript("unmigrated");
+    let transcript_str = transcript.to_str().unwrap();
+
+    observe_to_end(&f, transcript_str);
+    assert!(
+        cursor_parser_version(&f).is_err(),
+        "a v1 ledger has no parser_version column"
+    );
+    mark_load_attempted(&f);
+    for pass in 1..=2 {
+        let document = observe_native(&f, transcript_str, &format!("v1 pass {pass}"));
+        assert_eq!(document["unread_backlog"], false, "{document}");
+    }
+    assert_eq!(
+        f.observation_states(),
+        vec!["attempted".to_string()],
+        "without stored versions the watermark is trusted, as before"
+    );
+}
+
 // Small records must retain a repair overlap as well as make forward progress.
 // Exercise both an initial boundary and a later boundary with a nonzero rewind start.
 #[test]

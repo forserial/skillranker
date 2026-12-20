@@ -2666,6 +2666,8 @@ fn observe_owned(
     // Set by whichever ingestion path runs, so the command can say that it did not reach the end
     // of its input instead of implying it did.
     let mut unread_backlog = false;
+    // The parser version that read the bytes behind the new watermark; native reads only.
+    let mut watermark_parser_version = None;
     // Native transcripts also yield the lineage the hook resolves over: harness-record placeholders,
     // response identity and sidechains. Without it, concurrent tool calls of one response read as
     // sibling forks and every real Claude session is unresolvable.
@@ -2778,7 +2780,19 @@ fn observe_owned(
                 byte_offset: stored.last_offset_bytes,
                 last_event_id: crate::identity::EventId::new(stored.last_complete_event_id.clone())
                     .ok(),
-                parser_version: crate::context::jsonl::PARSER_VERSION,
+                // The reader resumes only from a watermark its own parser wrote; any other version
+                // re-reads the transcript from the start, so a parser fix reaches records already
+                // behind the watermark (sr-stbr). A row from before the ledger stored versions is
+                // re-read once. A ledger too old to store them cannot record what read the bytes,
+                // and treating every pass as a mismatch would re-read the file for ever, so that
+                // case keeps resuming as before; `sr ledger migrate --apply` enables the check.
+                parser_version: match stored.parser_version {
+                    crate::storage::CursorParserVersion::Known(version) => version,
+                    crate::storage::CursorParserVersion::Unknown => 0,
+                    crate::storage::CursorParserVersion::Untracked => {
+                        crate::context::jsonl::PARSER_VERSION
+                    }
+                },
             })
         });
         let snapshot = crate::context::jsonl::snapshot_jsonl(
@@ -2801,6 +2815,7 @@ fn observe_owned(
         unread_backlog = snapshot.unread_backlog;
         let bytes_scanned = snapshot.cursor.byte_offset;
         let watermark_event_id = snapshot.cursor.last_event_id;
+        watermark_parser_version = Some(snapshot.cursor.parser_version);
         let lineage = snapshot.lineage;
         let events = snapshot.events;
         let current = events.iter().rev().find(|e| {
@@ -3195,6 +3210,10 @@ fn observe_owned(
         last_complete_event_id: last_event_id.clone(),
         last_offset_bytes: bytes_scanned,
         updated_at_unix_ms: now_ms,
+        parser_version: watermark_parser_version.map_or(
+            crate::storage::CursorParserVersion::Unknown,
+            crate::storage::CursorParserVersion::Known,
+        ),
     };
 
     let recorded = if is_native {

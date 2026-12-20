@@ -257,6 +257,7 @@ fn two_process_clear_fences_stale_rank_writer_and_prevents_history_resurrection(
         last_complete_event_id: "evt-stale".into(),
         last_offset_bytes: 50,
         updated_at_unix_ms: 2000,
+        parser_version: CursorParserVersion::Unknown,
     };
     let res_cur = store_a.update_session_cursor(inv_a.clock(), &cx_a, &cursor_stale, stamp_a);
     assert_eq!(

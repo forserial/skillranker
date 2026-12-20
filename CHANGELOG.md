@@ -124,6 +124,15 @@
   stayed correct, but long sessions were read again and again. The watermark
   now keeps the last identified record. A cursor already stored as `event-0`
   is re-read from the start once and then resumes normally.
+- Parser fixes now reach transcript records `sr observe` had already read
+  (sr-stbr). Observation cursors did not record which parser version read the
+  bytes behind them, so after a fix such as sr-4no9, loads recorded earlier
+  stayed `attempted`. Ledger schema 3 (`sr ledger migrate --apply`, migration
+  `v3-cursor-parser-version`) stores the version with each cursor; a cursor
+  from another version, or one written before the migration, is re-read from
+  the start once, upgrading earlier rows in place without adding new ones.
+  Ledgers at schema 1 or 2 keep working as before without the check;
+  `sr ledger status` offers the upgrade.
 - Continued Claude sessions have a session identity again (sr-pru1). Claude
   starts a continued session's transcript with the history it inherited, still
   under the earlier session's ID; `sr` required every session ID in the first
