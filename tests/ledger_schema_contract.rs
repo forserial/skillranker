@@ -566,6 +566,7 @@ fn ledger_handle_rejects_same_directory_database_replacement() {
         last_complete_event_id: "event-1".into(),
         last_offset_bytes: 100,
         updated_at_unix_ms: 1,
+        parser_version: CursorParserVersion::Untracked,
     };
     store
         .update_session_cursor(inv.clock(), &cx, &cursor, stamp)
@@ -945,6 +946,7 @@ fn ledger_session_cursors_distinct_watermarks() {
         last_complete_event_id: "msg-10".into(),
         last_offset_bytes: 4096,
         updated_at_unix_ms: 1700000000,
+        parser_version: CursorParserVersion::Untracked,
     };
     store
         .update_session_cursor(clock, &cx, &rank_cur, stamp)
@@ -970,6 +972,7 @@ fn ledger_session_cursors_distinct_watermarks() {
         last_complete_event_id: "msg-08".into(),
         last_offset_bytes: 3200,
         updated_at_unix_ms: 1700000010,
+        parser_version: CursorParserVersion::Untracked,
     };
     store
         .update_session_cursor(clock, &cx, &obs_cur, stamp)

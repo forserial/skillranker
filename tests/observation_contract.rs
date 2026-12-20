@@ -466,6 +466,7 @@ fn observe_boundary_producer_keys_do_not_reassign_legacy_rows() {
             last_complete_event_id: "load-0".into(),
             last_offset_bytes: 12,
             updated_at_unix_ms: 1234,
+            parser_version: CursorParserVersion::Untracked,
         };
         assert_eq!(
             record_observations_with_cursor(
@@ -1452,6 +1453,7 @@ fn test_cas_cursor_generation_conflict_prevents_stale_overwrites() {
         last_complete_event_id: "ev-1".into(),
         last_offset_bytes: 100,
         updated_at_unix_ms: 1000,
+        parser_version: CursorParserVersion::Unknown,
     };
 
     let obs_1 = NewObservation {
@@ -1500,6 +1502,7 @@ fn test_cas_cursor_generation_conflict_prevents_stale_overwrites() {
         last_complete_event_id: "ev-2-stale".into(),
         last_offset_bytes: 200,
         updated_at_unix_ms: 1100,
+        parser_version: CursorParserVersion::Unknown,
     };
 
     let res_stale = record_observations_with_cursor(
@@ -1523,6 +1526,7 @@ fn test_cas_cursor_generation_conflict_prevents_stale_overwrites() {
         last_complete_event_id: "ev-2".into(),
         last_offset_bytes: 200,
         updated_at_unix_ms: 1200,
+        parser_version: CursorParserVersion::Unknown,
     };
 
     let res2 = record_observations_with_cursor(
@@ -1579,6 +1583,7 @@ fn test_atomic_watermark_advance_and_generation_bump() {
         last_complete_event_id: "ev-100".into(),
         last_offset_bytes: 500,
         updated_at_unix_ms: 2000,
+        parser_version: CursorParserVersion::Unknown,
     };
 
     let obs = NewObservation {
@@ -1638,6 +1643,7 @@ fn test_deduplication_of_source_event_key() {
         last_complete_event_id: "ev-1".into(),
         last_offset_bytes: 100,
         updated_at_unix_ms: 1000,
+        parser_version: CursorParserVersion::Unknown,
     };
 
     let obs = NewObservation {
@@ -1673,6 +1679,7 @@ fn test_deduplication_of_source_event_key() {
         last_complete_event_id: "ev-2".into(),
         last_offset_bytes: 200,
         updated_at_unix_ms: 1100,
+        parser_version: CursorParserVersion::Unknown,
     };
 
     let obs_dup = NewObservation {
@@ -1759,6 +1766,7 @@ fn test_attribution_to_latest_preceding_emission_within_30_min() {
         last_complete_event_id: "tool-1".into(),
         last_offset_bytes: 300,
         updated_at_unix_ms: 1_600_000,
+        parser_version: CursorParserVersion::Unknown,
     };
 
     let obs_recent = NewObservation {
@@ -1810,6 +1818,7 @@ fn test_attribution_to_latest_preceding_emission_within_30_min() {
         last_complete_event_id: "tool-2".into(),
         last_offset_bytes: 600,
         updated_at_unix_ms: 5_000_000,
+        parser_version: CursorParserVersion::Unknown,
     };
 
     let obs_late = NewObservation {
@@ -3196,6 +3205,7 @@ fn observation_completion_is_identity_bound_monotone_and_cursor_atomic() {
         last_complete_event_id: "call".into(),
         last_offset_bytes: 100,
         updated_at_unix_ms: 1000,
+        parser_version: CursorParserVersion::Unknown,
     };
     let original = NewObservation {
         observation_id: "observation".into(),
@@ -3316,6 +3326,7 @@ fn a_uniqueness_clash_is_reported_as_a_conflict_not_as_corruption() {
         last_complete_event_id: "ev-1".into(),
         last_offset_bytes: 10,
         updated_at_unix_ms: 1_000,
+        parser_version: CursorParserVersion::Unknown,
     };
 
     assert_eq!(

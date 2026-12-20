@@ -29,6 +29,9 @@ use std::path::Path;
 
 // Tool result status now reads Claude's record-level outcome: rebuild prior cursor state.
 pub const PARSER_VERSION: u32 = 4;
+// `sr observe` passes 0 for a stored watermark whose parser version is unknown, so a real
+// version must never be 0 (sr-stbr).
+const _: () = assert!(PARSER_VERSION > 0);
 
 /// How far an observation read rewinds behind its own watermark.
 ///
