@@ -16,7 +16,7 @@ mod stub_python;
 mod support;
 
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2207,6 +2207,156 @@ fn a_rewritten_transcript_is_re_read_instead_of_resumed_at_a_stale_offset() {
         vec!["loaded".to_string()],
         "the stale offset must not be trusted: the rewritten file has to be read from its start"
     );
+}
+
+/// A pass that ends on records without a `uuid` keeps proving its watermark (sr-j7k5).
+///
+/// Current Claude transcripts end with harness records that carry no `uuid` (`last-prompt`,
+/// `cost-state` and others), and a pass with nothing new to read has no conversation events in
+/// its window at all. `observe` used to store the last id among the window's own events and fall
+/// back to the placeholder `event-0` when there was none, although the reader carries the last
+/// identified record forward. The next pass could not find `event-0`, treated the transcript as
+/// replaced and re-read it from byte 0, one window per pass, over and over.
+///
+/// The transcript is longer than one window, so a rebuild is visible: it leaves the watermark at
+/// the end of the first window, short of the end of the file, and reports a backlog.
+#[test]
+fn a_pass_ending_on_uuid_less_records_resumes_instead_of_rebuilding() {
+    let f = Fixture::new();
+    f.long_claude_session("uuid-less-tail", 2_100, 5);
+    f.ledger_init();
+    let transcript = f.transcript("uuid-less-tail");
+    let transcript_str = transcript.to_str().unwrap();
+    let observe = |label: &str| -> Value {
+        let out = f
+            .command(
+                1,
+                &[
+                    "observe",
+                    "--transcript",
+                    transcript_str,
+                    "--harness",
+                    "claude_code",
+                    "--json",
+                ],
+            )
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{label} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let cursor = || -> (String, i64) {
+        let conn = rusqlite::Connection::open(f.ledger_db()).unwrap();
+        conn.query_row(
+            "SELECT last_complete_event_id, last_offset_bytes FROM session_cursors \
+             WHERE cursor_kind = 'observation'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    let len = || i64::try_from(std::fs::metadata(&transcript).unwrap().len()).unwrap();
+
+    // Reach the end of the transcript first; the backlog is expected while it is read.
+    let mut caught_up = false;
+    for pass in 1..=6 {
+        if observe(&format!("catch-up pass {pass}"))["unread_backlog"] == false {
+            caught_up = true;
+            break;
+        }
+    }
+    assert!(caught_up, "the transcript must be read to its end");
+    let (caught_up_id, caught_up_offset) = cursor();
+    assert_eq!(caught_up_offset, len());
+    assert_ne!(caught_up_id, "event-0");
+
+    // Nothing new: the window holds no conversation event.
+    for pass in 1..=2 {
+        let document = observe(&format!("idle pass {pass}"));
+        assert_eq!(
+            document["unread_backlog"], false,
+            "idle pass {pass} rebuilt the read: {document}"
+        );
+        assert_eq!(
+            cursor(),
+            (caught_up_id.clone(), len()),
+            "idle pass {pass} must keep the watermark and the id that proves it"
+        );
+    }
+
+    // The session ends with harness records that carry no uuid.
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .unwrap();
+    for record in [
+        json!({"type": "last-prompt", "lastPrompt": "done", "sessionId": "uuid-less-tail"}),
+        json!({"type": "cost-state", "sessionId": "uuid-less-tail", "costUsd": 0.01}),
+        json!({"type": "tools-used", "sessionId": "uuid-less-tail", "tools": ["Skill"]}),
+    ] {
+        writeln!(file, "{record}").unwrap();
+    }
+    drop(file);
+    for pass in 1..=2 {
+        let document = observe(&format!("tail pass {pass}"));
+        assert_eq!(
+            document["unread_backlog"], false,
+            "tail pass {pass} rebuilt the read: {document}"
+        );
+        assert_eq!(
+            cursor(),
+            (caught_up_id.clone(), len()),
+            "tail pass {pass} must advance past the uuid-less records and keep the proving id"
+        );
+    }
+    assert_eq!(
+        f.observation_states(),
+        vec!["loaded".to_string()],
+        "resuming must neither lose nor duplicate the observed load"
+    );
+
+    // A cursor an earlier build stored as `event-0` cannot prove its watermark. It is re-read
+    // from the start once, and the pass that rebuilds stores a real id, so later passes resume.
+    rusqlite::Connection::open(f.ledger_db())
+        .unwrap()
+        .execute(
+            "UPDATE session_cursors SET last_complete_event_id = 'event-0' \
+             WHERE cursor_kind = 'observation'",
+            [],
+        )
+        .unwrap();
+    let rebuilt = observe("legacy pass");
+    assert_eq!(
+        rebuilt["unread_backlog"], true,
+        "a placeholder watermark must be re-read from the start: {rebuilt}"
+    );
+    assert_ne!(
+        cursor().0,
+        "event-0",
+        "the rebuilding pass must store a real id"
+    );
+    let mut caught_up = false;
+    for pass in 1..=6 {
+        if observe(&format!("legacy catch-up pass {pass}"))["unread_backlog"] == false {
+            caught_up = true;
+            break;
+        }
+    }
+    assert!(caught_up, "the rebuilt read must reach the end again");
+    let healed = cursor();
+    let document = observe("healed idle pass");
+    assert_eq!(document["unread_backlog"], false, "{document}");
+    assert_eq!(
+        cursor(),
+        healed,
+        "a healed cursor resumes instead of rebuilding again"
+    );
+    assert_eq!(f.observation_states(), vec!["loaded".to_string()]);
 }
 
 // Small records must retain a repair overlap as well as make forward progress.
