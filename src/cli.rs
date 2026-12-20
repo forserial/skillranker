@@ -2669,9 +2669,9 @@ fn observe_owned(
     // Native transcripts also yield the lineage the hook resolves over: harness-record placeholders,
     // response identity and sidechains. Without it, concurrent tool calls of one response read as
     // sibling forks and every real Claude session is unresolvable.
-    let (normalized_context, bytes_scanned, native_lineage) = if let Some(context_path) =
-        context_file
-    {
+    // A native read also returns the reader's watermark id: the last identified record it has
+    // seen, carried forward from the stored cursor when this window holds none (sr-j7k5).
+    let ingested = if let Some(context_path) = context_file {
         let path = PathBuf::from(context_path);
         let input_workspace = workspace.clone();
         let bytes = crate::blocking::run_blocking_leaf(
@@ -2703,7 +2703,7 @@ fn observe_owned(
                 format!("Invalid normalized context: {e}"),
             )
         })?;
-        (ctx, bytes_len, None)
+        (ctx, bytes_len, None, None)
     } else if let (Some(transcript_str), Some(harness_str)) = (transcript_file, harness_opt) {
         let harness_id = crate::identity::HarnessId::new(harness_str)
             .map_err(|_| (2u8, "invalid-arguments", "Invalid harness ID".into()))?;
@@ -2800,6 +2800,7 @@ fn observe_owned(
         // there was more (AGENTS.md: expose truncation and partial coverage).
         unread_backlog = snapshot.unread_backlog;
         let bytes_scanned = snapshot.cursor.byte_offset;
+        let watermark_event_id = snapshot.cursor.last_event_id;
         let lineage = snapshot.lineage;
         let events = snapshot.events;
         let current = events.iter().rev().find(|e| {
@@ -2827,7 +2828,7 @@ fn observe_owned(
             explicit_skill_references: Vec::new(),
             supplied_loads: Vec::new(),
         };
-        (ctx, bytes_scanned, Some(lineage))
+        (ctx, bytes_scanned, Some(lineage), watermark_event_id)
     } else {
         return Err((
             3u8,
@@ -2835,6 +2836,7 @@ fn observe_owned(
             "Cass sessions lack durable session identity; observation writes require durable identity".into(),
         ));
     };
+    let (normalized_context, bytes_scanned, native_lineage, watermark_event_id) = ingested;
 
     let session_id = match &normalized_context.session_id {
         Some(s) => s.as_str().to_string(),
@@ -3165,12 +3167,24 @@ fn observe_owned(
         });
     }
 
-    let last_event_id = normalized_context
-        .events
-        .iter()
-        .rev()
-        .find_map(|e| e.event_id.as_ref().map(|id| id.as_str().to_string()))
-        .unwrap_or_else(|| "event-0".to_string());
+    // The stored id is what the next native pass uses to prove the watermark by content, so it
+    // must name a record that really precedes the watermark. The window's own events are not
+    // enough: a pass with nothing new, or one that ends on records without a uuid (current Claude
+    // transcripts close with `last-prompt`, `cost-state` and similar), has no identified event in
+    // its window. Falling back to the placeholder `event-0` there made the next pass fail the proof
+    // and re-read the transcript from byte 0, over and over (sr-j7k5). The reader carries the last
+    // identified record forward across windows; use that for native reads. The placeholder remains
+    // only for a read that has never seen an identified record.
+    let last_event_id = watermark_event_id
+        .as_ref()
+        .or_else(|| {
+            normalized_context
+                .events
+                .iter()
+                .rev()
+                .find_map(|e| e.event_id.as_ref())
+        })
+        .map_or_else(|| "event-0".to_string(), |id| id.as_str().to_string());
 
     let new_cursor = crate::storage::SessionCursor {
         workspace_root: workspace.to_string_lossy().to_string(),

@@ -116,6 +116,14 @@
 
 ### Fixed
 
+- `sr observe` no longer restarts a native Claude transcript from byte 0 after
+  a pass that read nothing new or ended on records without a `uuid` (sr-j7k5).
+  Such a pass stored the placeholder `event-0` as its watermark id instead of
+  the last identified record, so the next pass could not prove the watermark,
+  treated the file as replaced and re-read it one window at a time. Counts
+  stayed correct, but long sessions were read again and again. The watermark
+  now keeps the last identified record. A cursor already stored as `event-0`
+  is re-read from the start once and then resumes normally.
 - Continued Claude sessions have a session identity again (sr-pru1). Claude
   starts a continued session's transcript with the history it inherited, still
   under the earlier session's ID; `sr` required every session ID in the first
